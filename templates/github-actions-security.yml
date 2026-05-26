@@ -1,0 +1,195 @@
+# .github/workflows/security.yml
+# Pipeline de seguridad continua para proyectos PHP+MySQL
+# Cumple ISO 27001 A.8.25, A.8.29, A.8.32
+
+name: Security CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '0 6 * * 1' # lunes 06:00 UTC
+
+permissions:
+  contents: read
+  pull-requests: write
+  security-events: write
+
+jobs:
+  # ===========================================
+  # 1. Detectar secretos en código y historial
+  # ===========================================
+  secrets-scan:
+    name: Secrets Scan (gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Run gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # GITLEAKS_LICENSE: opcional para org grandes
+
+  # ===========================================
+  # 2. SAST PHP
+  # ===========================================
+  php-sast:
+    name: PHP Static Analysis
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          tools: composer, phpstan, psalm, phpcs
+
+      - name: Install deps
+        run: composer install --no-progress --prefer-dist
+
+      - name: PHPStan (nivel 8)
+        run: vendor/bin/phpstan analyse --level=8 src/
+
+      - name: Psalm
+        run: vendor/bin/psalm --no-progress
+
+      - name: PHPCS (security ruleset)
+        run: vendor/bin/phpcs --standard=PHPCompatibility,PSR12 src/
+
+  # ===========================================
+  # 3. Dependency vulnerability scan
+  # ===========================================
+  deps-audit:
+    name: Dependency Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+      - name: Composer audit
+        run: composer audit --abandoned=fail --no-dev
+      - name: NPM audit (si frontend)
+        run: |
+          if [ -f package.json ]; then
+            npm ci
+            npm audit --audit-level=high
+          fi
+
+  # ===========================================
+  # 4. Semgrep — OWASP rules
+  # ===========================================
+  semgrep:
+    name: Semgrep OWASP
+    runs-on: ubuntu-latest
+    container: semgrep/semgrep
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          semgrep --config p/owasp-top-ten \
+                  --config p/php \
+                  --config p/security-audit \
+                  --error \
+                  --severity ERROR \
+                  --severity WARNING \
+                  --json -o semgrep-results.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: semgrep-results
+          path: semgrep-results.json
+
+  # ===========================================
+  # 5. CodeQL
+  # ===========================================
+  codeql:
+    name: CodeQL
+    runs-on: ubuntu-latest
+    permissions:
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: github/codeql-action/init@v3
+        with:
+          languages: javascript, python  # añadir según stack
+      - uses: github/codeql-action/analyze@v3
+
+  # ===========================================
+  # 6. Trivy — escaneo de IaC y contenedores
+  # ===========================================
+  trivy:
+    name: Trivy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Trivy filesystem scan
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: 'fs'
+          scan-ref: '.'
+          severity: 'CRITICAL,HIGH'
+          exit-code: '1'
+
+  # ===========================================
+  # 7. Tests
+  # ===========================================
+  tests:
+    name: Tests
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8
+        env:
+          MYSQL_ROOT_PASSWORD: secret
+          MYSQL_DATABASE: testdb
+        ports:
+          - 3306:3306
+        options: --health-cmd="mysqladmin ping" --health-interval=5s --health-timeout=2s --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+      - run: composer install --no-progress --prefer-dist
+      - run: vendor/bin/phpunit --colors=always
+        env:
+          DB_HOST: 127.0.0.1
+          DB_USER: root
+          DB_PASSWORD: secret
+          DB_NAME: testdb
+
+  # ===========================================
+  # 8. Headers HTTP (post-deploy staging)
+  # ===========================================
+  http-headers:
+    name: HTTP Security Headers
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/develop' # solo en staging
+    steps:
+      - name: Curl staging
+        run: |
+          URL="https://staging.dominio.com"
+          curl -I -s "$URL" -o headers.txt
+          cat headers.txt
+          for header in "strict-transport-security" "x-content-type-options" "x-frame-options" "referrer-policy" "content-security-policy"; do
+            if ! grep -qi "^$header:" headers.txt; then
+              echo "❌ Falta header: $header"
+              exit 1
+            fi
+          done
+          echo "✅ Todos los headers presentes"
+
+  # ===========================================
+  # 9. Block merge si fallan los críticos
+  # ===========================================
+  gate:
+    name: Security Gate
+    runs-on: ubuntu-latest
+    needs: [secrets-scan, php-sast, deps-audit, semgrep, codeql, trivy, tests]
+    steps:
+      - run: echo "✅ Security gate passed"

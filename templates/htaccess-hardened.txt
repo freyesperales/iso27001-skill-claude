@@ -1,0 +1,164 @@
+# .htaccess endurecido — copiar en raíz del webroot
+# Cumple ISO 27001 A.8.9 (gestión configuración) + A.8.24 (criptografía)
+# Probado en Apache 2.4. Verificar que `mod_headers` y `mod_rewrite` están activos.
+
+# ======================================================
+# 1. Bloquear acceso a archivos sensibles
+# ======================================================
+<FilesMatch "^(\.env|\.env\..*|\.git|\.gitignore|\.gitattributes|composer\.(json|lock)|package\.(json|lock)|package-lock\.json|yarn\.lock|pnpm-lock\.yaml|README\.md|CHANGELOG\.md|LICENSE|Dockerfile|docker-compose\.yml|wp-config\.php|wp-config-sample\.php|\.htaccess|\.htpasswd|\.user\.ini|php\.ini|error_log|access_log|.*\.sql|.*\.dump|.*\.bak|.*\.swp|.*\.orig|.*\.old)$">
+  Require all denied
+</FilesMatch>
+
+# Bloquear cualquier ruta que empiece por . (dotfiles)
+RedirectMatch 404 /\.
+
+# Bloquear .git en cualquier subcarpeta
+RedirectMatch 404 /\.git
+
+# Bloquear acceso al CHANGELOG y LICENSE por si revelan versiones
+RedirectMatch 404 /(CHANGELOG|LICENSE|README)$
+
+# ======================================================
+# 2. Deshabilitar listado de directorios
+# ======================================================
+Options -Indexes -ExecCGI -Includes
+
+# ======================================================
+# 3. Forzar HTTPS
+# ======================================================
+RewriteEngine On
+RewriteCond %{HTTPS} off
+RewriteCond %{HTTP:X-Forwarded-Proto} !=https
+RewriteRule (.*) https://%{HTTP_HOST}%{REQUEST_URI} [R=301,L]
+
+# ======================================================
+# 4. Headers de seguridad
+# ======================================================
+<IfModule mod_headers.c>
+  # HSTS — fuerza HTTPS durante 2 años (incluye subdominios + preload)
+  Header always set Strict-Transport-Security "max-age=63072000; includeSubDomains; preload"
+
+  # Bloquea sniffing MIME
+  Header always set X-Content-Type-Options "nosniff"
+
+  # Anti-clickjacking
+  Header always set X-Frame-Options "SAMEORIGIN"
+
+  # Referrer policy
+  Header always set Referrer-Policy "strict-origin-when-cross-origin"
+
+  # Permissions Policy (antes Feature Policy)
+  Header always set Permissions-Policy "geolocation=(), microphone=(), camera=(), payment=(), usb=(), magnetometer=(), accelerometer=()"
+
+  # Cross-Origin headers (ajustar según necesidad)
+  Header always set Cross-Origin-Opener-Policy "same-origin"
+  Header always set Cross-Origin-Resource-Policy "same-origin"
+
+  # Quitar headers que filtran info
+  Header unset X-Powered-By
+  Header unset Server
+  Header always unset X-AspNet-Version
+  Header always unset X-AspNetMvc-Version
+
+  # CSP — AJUSTAR según el frontend
+  # Versión estricta (sin inline, sin eval):
+  Header always set Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; upgrade-insecure-requests"
+
+  # Si necesitas relajarlo para inline scripts/CSS (WordPress típico):
+  # Header always set Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' https: data:; connect-src 'self' https:; object-src 'none'; base-uri 'self'; form-action 'self'"
+</IfModule>
+
+# ======================================================
+# 5. Limitar métodos HTTP
+# ======================================================
+<LimitExcept GET POST HEAD OPTIONS>
+  Require all denied
+</LimitExcept>
+
+# ======================================================
+# 6. Proteger wp-login.php contra brute force (si WordPress)
+# ======================================================
+# <Files wp-login.php>
+#   AuthType Basic
+#   AuthName "Acceso restringido"
+#   AuthUserFile /home/USUARIO/.htpasswd
+#   Require valid-user
+# </Files>
+
+# ======================================================
+# 7. Bloquear xmlrpc.php si no se usa
+# ======================================================
+<Files xmlrpc.php>
+  Require all denied
+</Files>
+
+# ======================================================
+# 8. Bloquear user-agents maliciosos comunes
+# ======================================================
+<IfModule mod_rewrite.c>
+  RewriteCond %{HTTP_USER_AGENT} (sqlmap|nikto|nessus|metis|nmap|whatweb|wpscan|masscan|zgrab) [NC]
+  RewriteRule .* - [F,L]
+</IfModule>
+
+# ======================================================
+# 9. PHP hardening vía .htaccess (si permitido)
+# ======================================================
+<IfModule mod_php.c>
+  php_flag display_errors Off
+  php_flag log_errors On
+  php_flag expose_php Off
+  php_flag allow_url_include Off
+  php_flag session.cookie_secure On
+  php_flag session.cookie_httponly On
+  php_value session.cookie_samesite "Lax"
+</IfModule>
+
+# ======================================================
+# 10. Bloquear inyección común en URL
+# ======================================================
+<IfModule mod_rewrite.c>
+  RewriteCond %{QUERY_STRING} (\<|%3C).*script.*(\>|%3E) [NC,OR]
+  RewriteCond %{QUERY_STRING} GLOBALS(=|\[|\%[0-9A-Z]{0,2}) [OR]
+  RewriteCond %{QUERY_STRING} _REQUEST(=|\[|\%[0-9A-Z]{0,2}) [OR]
+  RewriteCond %{QUERY_STRING} ^.*(\(|\)|<|>|%3c|%3e).* [NC,OR]
+  RewriteCond %{QUERY_STRING} ^.*(\x00|\x04|\x08|\x0d|\x1b|\x20).* [NC]
+  RewriteRule ^(.*)$ - [F,L]
+</IfModule>
+
+# ======================================================
+# 11. Cache estática (rendimiento + cabecera segura)
+# ======================================================
+<IfModule mod_expires.c>
+  ExpiresActive On
+  ExpiresByType image/jpg "access plus 1 year"
+  ExpiresByType image/jpeg "access plus 1 year"
+  ExpiresByType image/png "access plus 1 year"
+  ExpiresByType image/webp "access plus 1 year"
+  ExpiresByType image/svg+xml "access plus 1 year"
+  ExpiresByType text/css "access plus 1 month"
+  ExpiresByType application/javascript "access plus 1 month"
+  ExpiresByType application/pdf "access plus 1 month"
+  ExpiresDefault "access plus 2 days"
+</IfModule>
+
+# ======================================================
+# 12. Compresión
+# ======================================================
+<IfModule mod_deflate.c>
+  AddOutputFilterByType DEFLATE text/html text/plain text/xml text/css text/javascript application/javascript application/json application/xml application/rss+xml image/svg+xml
+</IfModule>
+
+# ======================================================
+# WordPress — bloque BEGIN/END (preservar si usa permalinks)
+# ======================================================
+# BEGIN WordPress
+# <IfModule mod_rewrite.c>
+# RewriteEngine On
+# RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]
+# RewriteBase /
+# RewriteRule ^index\.php$ - [L]
+# RewriteCond %{REQUEST_FILENAME} !-f
+# RewriteCond %{REQUEST_FILENAME} !-d
+# RewriteRule . /index.php [L]
+# </IfModule>
+# END WordPress

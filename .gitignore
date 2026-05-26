@@ -1,0 +1,26 @@
+# Auditorías generadas por la skill (contienen información sensible)
+audits/
+governance-docs/
+*.log
+hacker-trace.log
+
+# Backups y temporales
+*.bak
+*.swp
+*.tmp
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.idea/
+.vscode/
+
+# Secretos por si acaso
+.env
+.env.*
+*.key
+*.pem
+*.p12
